@@ -300,7 +300,7 @@ export default function Home() {
 
       <section className="hero">
         <h1 className="heroTitle">
-          Fast, real-time GeoJSON API for Bengaluru buses.
+          Fast, real time GeoJSON API for Bengaluru buses.
         </h1>
         <p className="heroSub">
           Served directly from BMTC 2.0 upstream with indexed spatial queries,
@@ -555,7 +555,7 @@ export default function Home() {
       </section>
 
       <footer className="footer">
-        <span>Open BMTC API · Jagath Sajjan · Official BMTC 2.0 upstream</span>
+        <span>Open BMTC API ~ Jagath Sajjan</span>
         <div className="footerLinks">
           <a href="/api/meta" target="_blank" rel="noreferrer">
             meta
