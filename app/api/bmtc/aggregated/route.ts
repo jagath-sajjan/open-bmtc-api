@@ -1,144 +1,111 @@
 import { NextRequest } from "next/server";
-import clientPromise from "@/lib/mongo";
+import { staticCache } from "@/lib/cache";
+import { parseBbox, parseLimit } from "@/lib/geo";
+import {
+  STATIC_CACHE_CONTROL,
+  errorResponse,
+  jsonResponse,
+  optionsResponse,
+} from "@/lib/http";
+import { getDb, type AggregatedStopDoc } from "@/lib/mongo";
+import { escapeRegex, getRouteCandidates } from "@/lib/normalize";
 
 export const runtime = "nodejs";
 
-// helper func
-function simplifyLineString(coordinates: number[][], tolerance: number) {
-  if (coordinates.length <= 2) return coordinates;
-
-  const simplified: number[][] = [coordinates[0]];
-  let lastKept = coordinates[0];
-
-  for (let i = 1; i < coordinates.length - 1; i++) {
-    const [lng, lat] = coordinates[i];
-    const [lastLng, lastLat] = lastKept;
-
-    if (Math.abs(lng - lastLng) + Math.abs(lat - lastLat) >= tolerance) {
-      simplified.push(coordinates[i]);
-      lastKept = coordinates[i];
-    }
-  }
-
-  simplified.push(coordinates[coordinates.length - 1]);
-  return simplified;
+export async function OPTIONS() {
+  return optionsResponse();
 }
 
 export async function GET(req: NextRequest) {
-  const routeId = req.nextUrl.searchParams.get("routeId");
-  const simplifyParam = req.nextUrl.searchParams.get("simplify");
-  const simplifyTolerance = simplifyParam ? Number(simplifyParam) : null;
-  const bboxParam = req.nextUrl.searchParams.get("bbox");
+  const started = performance.now();
+  const sp = req.nextUrl.searchParams;
 
-  const normalizedRouteId = routeId
-    ? routeId
-        .toUpperCase()
-        .trim()
-        .replace(/\s+/g, "")
-        .replace(/^(\d+)([A-Z])$/, "$1-$2")
-    : null;
-
-  const client = await clientPromise;
-  const db = client.db("bmtc");
-  const collection = db.collection("aggregated");
-
-  const query: any = {};
-
-  if (normalizedRouteId) {
-    query.route_list = normalizedRouteId;
+  const routeIdRaw = sp.get("routeId");
+  const qRaw = sp.get("q")?.trim().toLowerCase() || null;
+  const bboxParsed = parseBbox(sp.get("bbox"));
+  if (bboxParsed && "error" in bboxParsed) {
+    return errorResponse(bboxParsed.error, 400);
   }
 
-  if (bboxParam) {
-    const [minLng, minLat, maxLng, maxLat] = bboxParam.split(",").map(Number);
+  const limit = parseLimit(sp.get("limit"), 500, 6000);
+  const cacheKey = `agg:${routeIdRaw ?? ""}:${qRaw ?? ""}:${bboxParsed?.raw ?? ""}:${limit}`;
 
-    if ([minLng, minLat, maxLng, maxLat].some(Number.isNaN)) {
-      return new Response("Invalid bbox", { status: 400 });
-    }
+  try {
+    const { value, cacheHit } = await staticCache.getOrSet(cacheKey, async () => {
+      const db = await getDb();
+      const collection = db.collection<AggregatedStopDoc>("aggregated");
+      const query: Record<string, unknown> = {};
 
-    query.geometry = {
-      $geoWithin: {
-        $box: [
-          [minLng, minLat],
-          [maxLng, maxLat]
-        ]
+      if (routeIdRaw) {
+        query.route_list = { $in: getRouteCandidates(routeIdRaw) };
       }
-    };
+
+      if (qRaw) {
+        query.name_lower = { $regex: `^${escapeRegex(qRaw)}` };
+      }
+
+      if (bboxParsed) {
+        query.geometry = {
+          $geoWithin: {
+            $box: [
+              [bboxParsed.minLng, bboxParsed.minLat],
+              [bboxParsed.maxLng, bboxParsed.maxLat],
+            ],
+          },
+        };
+      }
+
+      const docs = await collection
+        .find(query, {
+          projection: {
+            _id: 0,
+            name: 1,
+            name_kn: 1,
+            stop_ids: 1,
+            route_list: 1,
+            route_count: 1,
+            variant_count: 1,
+            trip_count: 1,
+            geometry: 1,
+          },
+        })
+        .limit(limit)
+        .toArray();
+
+      const features = docs.map((doc) => ({
+        type: "Feature" as const,
+        geometry: doc.geometry,
+        properties: {
+          name: doc.name,
+          name_kn: doc.name_kn ?? null,
+          stop_ids: doc.stop_ids ?? [],
+          route_count: doc.route_count ?? 0,
+          variant_count: doc.variant_count ?? 0,
+          trip_count: doc.trip_count ?? 0,
+          route_list: doc.route_list ?? [],
+        },
+      }));
+
+      return {
+        type: "FeatureCollection" as const,
+        features,
+        meta: {
+          count: features.length,
+          routeId: routeIdRaw ? getRouteCandidates(routeIdRaw).at(-1) ?? routeIdRaw : null,
+          bbox: bboxParsed?.raw ?? null,
+          query: qRaw,
+          limit,
+        },
+      };
+    });
+
+    return jsonResponse(value, {
+      cacheControl: STATIC_CACHE_CONTROL,
+      cacheStatus: cacheHit ? "HIT" : "MISS",
+      durationMs: performance.now() - started,
+    });
+  } catch (err) {
+    console.error("[/api/bmtc/aggregated] Error:", err);
+    return errorResponse("Failed to fetch aggregated stops", 500);
   }
-
-  const docs = await collection
-    .find(query, {
-      projection: {
-        _id: 0,
-        name: 1,
-        geometry: 1,
-        route_list: 1,
-        route_count: 1
-      }
-    })
-    .limit(500)
-    .toArray();
-
-  let features = docs.map((doc: any) => ({
-    type: "Feature",
-    geometry: doc.geometry,
-    properties: {
-      name: doc.name,
-      route_count: doc.route_count,
-      route_list: doc.route_list
-    }
-  }));
-
-  if (simplifyTolerance) {
-    features = features.map((f: any) =>
-      f.geometry.type !== "LineString"
-        ? f
-        : {
-            ...f,
-            geometry: {
-              ...f.geometry,
-              coordinates: simplifyLineString(
-                f.geometry.coordinates,
-                simplifyTolerance
-              )
-            }
-          }
-    );
-  }
-
-  return Response.json(
-    {
-      type: "FeatureCollection",
-      features,
-      meta: {
-        count: features.length,
-        routeId: normalizedRouteId,
-        bbox: bboxParam,
-        simplified: !!simplifyTolerance
-      }
-    },
-    {
-      headers: {
-        "Cache-Control": "public, max-age=3600"
-      }
-    }
-  );
 }
-
-
-// export async function GET() {
-//     const res = await fetch(process.env.BMTC_AGGREGATED_URL!, {
-//         cache: "no-store" // http cache
-//         // next: { revalidate: 864000 } // 24h cache
-//     });
-
-//     if (!res.ok) {
-//         return new Response("Failed To Fetch AggStops", { status: 500 });
-//     }
-
-//     return new Response(await res.text(), {
-//         headers: {
-//             "Content-Type": "applications/json",
-//             "Cache-Control": "public,max-age=86400, stale-while-revalidate=43200"
-//         }
-//     });
-// }

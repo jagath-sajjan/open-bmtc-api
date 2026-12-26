@@ -1,121 +1,67 @@
-# Open BMTC Geo API
+# Open BMTC API
 
-Fast, bbox filtered GeoJSON API for BMTC routes and stops.  
-Built for maps. Built for speed.
-
-## DOCS AT https://open-bmtc-api.vercel.app/
-
-![Land](./public/land.png)
-
-## NEW v2: Database Implementation
-
-Next commit brings faster API with MongoDB backend!
-
-![Mongo DB](./public/mongo.png)
-
----
+Fast, real-time GeoJSON API for Bengaluru BMTC bus routes, stops, live vehicle positions, and arrival ETAs.  
+Powered directly by BMTC's official Namma BMTC 2.0 upstream (`production.zophop.com` & `crtslb.chalo.com`) — zero dependency on third-party GitHub mirrors.
 
 ## Endpoints
 
-**Base URL:**  
-`https://open-bmtc-api.vercel.app`
+Base URL: `https://open-bmtc-api.vercel.app`
 
-### Core Data
-- `GET /api/bmtc/routes`
-- `GET /api/bmtc/stops`
-- `GET /api/bmtc/aggregated`
+### Real-time & Search
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/bmtc/live?routeId=KIA-8` | Live bus positions, bearing, halted flag, next stop, and age (`&format=geojson` supported) |
+| `GET /api/bmtc/eta?stopId=ZL5yEBlN&routeId=V-335E` | Live arrival ETAs (seconds, minutes, distance) |
+| `GET /api/bmtc/search?q=500&limit=10` | Indexed prefix search across routes and stops (English + Kannada) |
+| `GET /api/bmtc/nearby?lat=12.9716&lng=77.5946&radius=600` | Nearest stops sorted by spherical distance in meters |
 
-### Info & Status
-- `GET /api/meta`
-- `GET /api/health`
+### GeoJSON Datasets
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/bmtc/routes` | Road-snapped route `LineString` features (`routeId`, `bbox`, `service`, `simplify`, `includeStops`, `limit`) |
+| `GET /api/bmtc/stops` | Individual stop `Point` features (`routeId`, `bbox`, `q`, `limit`) |
+| `GET /api/bmtc/aggregated` | Stops grouped by name with merged `route_list` and centroid coordinates |
 
----
+### System
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/meta` | Dataset counts, source metadata, sync timestamp, and feature flags |
+| `GET /api/health` | MongoDB ping health check and latency |
+| `POST /api/sync` | Protected manual sync endpoint (`Authorization: Bearer <SYNC_SECRET>`) |
 
-## Query Parameters (where supported)
+## Architecture
 
-| Param      | Description |
-|-----------|------------|
-| `bbox`     | Bounding box filter: `minLng,minLat,maxLng,maxLat` |
-| `routeId`  | Route identifier (example: `258-C`) |
-| `simplify` | Line simplification tolerance (example: `0.0005`) |
+- **Upstream source:** Direct sync from BMTC 2.0 production endpoints (`production.zophop.com`) and live Engine.IO v3 polling against `crtslb.chalo.com`.
+- **Zero-downtime sync:** Inserts into staging collections, builds all indexes first, and swaps atomically via MongoDB `renameCollection`.
+- **Speed:** Indexed lookups on `name`, `name_lower`, `id`, `chalo_route_id`, `chalo_stop_id`, `route_list`, and `2dsphere` geometry; in-memory LRU/TTL cache with request coalescing; CDN `s-maxage` + `stale-while-revalidate` headers; Ramer-Douglas-Peucker simplification.
+- **CORS:** Enabled across all read endpoints.
 
----
+## Environment Variables
 
-## Example Requests
-
-### Aggregated stops for a route
-```
-GET /api/bmtc/aggregated?routeId=258-C
-```
-
-### Aggregated stops inside a bounding box
-```
-GET /api/bmtc/aggregated?bbox=77.5,12.9,77.7,13.1
-```
-
-### Simplified route geometry
-```
-GET /api/bmtc/routes?routeId=258-C&simplify=0.0005
-```
-
----
-
-## Postman Example
-
-**Request**
-```
-GET https://open-bmtc-api.vercel.app/api/bmtc/aggregated?routeId=258-C
+```env
+MONGO_DB=mongodb+srv://...
+MONGO_DB_NAME=bmtc
+BMTC_UPSTREAM_BASE=https://production.zophop.com
+SYNC_SECRET=your-secret-for-http-sync
 ```
 
-**Response**
-```json
-{
-  "type": "FeatureCollection",
-  "features": [
-    {
-      "type": "Feature",
-      "geometry": {
-        "type": "Point",
-        "coordinates": [77.5946, 12.9716]
-      },
-      "properties": {
-        "name": "Majestic",
-        "trip_count": 24,
-        "route_list": ["258-C"]
-      }
-    }
-  ]
-}
+## Syncing Data
+
+Run locally anytime:
+
+```bash
+npm run sync
 ```
 
----
+For automated weekly updates, add `MONGO_DB` as a repository secret in GitHub Actions to enable [.github/workflows/sync.yml](./.github/workflows/sync.yml).
 
-## Meta & Health
+## Local Development
 
-### API Metadata
+```bash
+npm ci
+npm run dev
 ```
-GET /api/meta
-```
-Returns dataset counts and supported features.
-
-### Health Check
-```
-GET /api/health
-```
-Returns API + database status. Useful for uptime monitoring.
-
----
-
-## Data & Architecture
-
-- MongoDB backed (GeoJSON/GTFS stored as documents to update DB)
-- 2dsphere indexes for fast spatial queries
-- No external GeoJSON fetch at runtime
-- Cached responses for app-safe usage
-
----
 
 ## Used By
 
-This API is actively used by:  
-https://github.com/jagath-sajjan/OPENBMTC
+- [OPENBMTC](https://github.com/jagath-sajjan/OPENBMTC)

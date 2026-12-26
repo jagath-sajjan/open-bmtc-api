@@ -1,104 +1,115 @@
 import { NextRequest } from "next/server";
-import clientPromise from "@/lib/mongo";
+import { staticCache } from "@/lib/cache";
+import { parseBbox, parseLimit } from "@/lib/geo";
+import {
+  STATIC_CACHE_CONTROL,
+  errorResponse,
+  jsonResponse,
+  optionsResponse,
+} from "@/lib/http";
+import { getDb, type StopDoc } from "@/lib/mongo";
+import { escapeRegex, getRouteCandidates } from "@/lib/normalize";
 
 export const runtime = "nodejs";
 
-export async function GET(req: NextRequest) {
-
-    const routeId = req.nextUrl.searchParams.get("routeId");
-    const normalizedRouteId = routeId
-        ? routeId
-            .toUpperCase()
-            .trim()
-            .replace(/\s+/g, "")
-            .replace(/^(\d+)([A-Z])$/, "$1-$2")
-        : null;
-
-    const bboxParam = req.nextUrl.searchParams.get("bbox");
-
-    const client = await clientPromise;
-    const db = client.db("bmtc");
-    const collection = db.collection("stops");
-
-    const query: any = {};
-
-    if (normalizedRouteId) {
-        query.route_list = normalizedRouteId;
-    }
-
-    if (bboxParam) {
-        const [minLng, minLat, maxLng, maxLat] = bboxParam.split(",").map(Number);
-
-        if ([minLng, minLat, maxLng, maxLat].some(Number.isNaN)) {
-            return new Response("Invaild bbox", { status: 400 });
-        }
-
-        query.location = {
-            $geoWithin: {
-                $box: [
-                    [minLng, minLat],
-                    [maxLng, maxLat]
-                ]
-            }
-        };
-    }
-
-    const docs = await collection.find(
-        query,
-        {
-            projection: {
-                _id: 0,
-                geometry: 1,
-                name: 1,
-                trip_count: 1,
-                route_count: 1,
-                route_list: 1,
-                id: 1
-            }
-        }
-    )
-    .limit(500)
-    .toArray();
-
-    const features = docs.map((doc: any) => ({
-        type: "Feature",
-        geometry: doc.geometry,
-        properties: {
-            name: doc.name,
-            trip_count: doc.trip_count,
-            route_count: doc.route_count,
-            route_list: doc.route_list,
-            id: doc.id
-        }
-    }));
-
-    return Response.json(
-        {
-            type: "FeatureCollection",
-            features
-        },
-        {
-            headers: {
-                "Cache-Control": "public, max-age=3600"
-            }
-        }
-    );
+export async function OPTIONS() {
+  return optionsResponse();
 }
 
-// export async function GET() {
-//     const res = await fetch(process.env.BMTC_STOPS_URL!, {
-//         cache: "no-store" // http cachin
-//        // next: { revalidate: 864000 } // 24h cache
-//     });
+export async function GET(req: NextRequest) {
+  const started = performance.now();
+  const sp = req.nextUrl.searchParams;
 
-//     if (!res.ok) {
-//         return new Response("Failed to Fetch Stops", { status: 500 });
-//     }
+  const routeIdRaw = sp.get("routeId");
+  const qRaw = sp.get("q")?.trim().toLowerCase() || null;
+  const bboxParsed = parseBbox(sp.get("bbox"));
+  if (bboxParsed && "error" in bboxParsed) {
+    return errorResponse(bboxParsed.error, 400);
+  }
 
-//     return new Response(await res.text(), {
-//         headers: {
-//             "Content-Type": "application/json",
-//             "Cache-Control": "public, max-age=86400, stale-while-revalidate=43200"
-//         }
-//     });
-// }
+  const limit = parseLimit(sp.get("limit"), 500, 12000);
+  const cacheKey = `stops:${routeIdRaw ?? ""}:${qRaw ?? ""}:${bboxParsed?.raw ?? ""}:${limit}`;
+
+  try {
+    const { value, cacheHit } = await staticCache.getOrSet(cacheKey, async () => {
+      const db = await getDb();
+      const collection = db.collection<StopDoc>("stops");
+      const query: Record<string, unknown> = {};
+
+      if (routeIdRaw) {
+        query.route_list = { $in: getRouteCandidates(routeIdRaw) };
+      }
+
+      if (qRaw) {
+        query.name_lower = { $regex: `^${escapeRegex(qRaw)}` };
+      }
+
+      if (bboxParsed) {
+        query.location = {
+          $geoWithin: {
+            $box: [
+              [bboxParsed.minLng, bboxParsed.minLat],
+              [bboxParsed.maxLng, bboxParsed.maxLat],
+            ],
+          },
+        };
+      }
+
+      const docs = await collection
+        .find(query, {
+          projection: {
+            _id: 0,
+            id: 1,
+            chalo_stop_id: 1,
+            name: 1,
+            name_kn: 1,
+            rms_stage_id: 1,
+            trip_count: 1,
+            variant_count: 1,
+            route_count: 1,
+            route_list: 1,
+            geometry: 1,
+          },
+        })
+        .limit(limit)
+        .toArray();
+
+      const features = docs.map((doc) => ({
+        type: "Feature" as const,
+        geometry: doc.geometry,
+        properties: {
+          id: doc.id,
+          chalo_stop_id: doc.chalo_stop_id,
+          name: doc.name,
+          name_kn: doc.name_kn ?? null,
+          rms_stage_id: doc.rms_stage_id ?? null,
+          trip_count: doc.trip_count ?? 0,
+          variant_count: doc.variant_count ?? 0,
+          route_count: doc.route_count ?? 0,
+          route_list: doc.route_list ?? [],
+        },
+      }));
+
+      return {
+        type: "FeatureCollection" as const,
+        features,
+        meta: {
+          count: features.length,
+          routeId: routeIdRaw ? getRouteCandidates(routeIdRaw).at(-1) ?? routeIdRaw : null,
+          bbox: bboxParsed?.raw ?? null,
+          query: qRaw,
+          limit,
+        },
+      };
+    });
+
+    return jsonResponse(value, {
+      cacheControl: STATIC_CACHE_CONTROL,
+      cacheStatus: cacheHit ? "HIT" : "MISS",
+      durationMs: performance.now() - started,
+    });
+  } catch (err) {
+    console.error("[/api/bmtc/stops] Error:", err);
+    return errorResponse("Failed to fetch stops", 500);
+  }
+}

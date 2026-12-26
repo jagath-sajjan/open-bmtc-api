@@ -1,151 +1,166 @@
 import { NextRequest } from "next/server";
-import clientPromise from "@/lib/mongo";
+import { staticCache } from "@/lib/cache";
+import {
+  parseBbox,
+  parseLimit,
+  parseTolerance,
+  simplifyLineString,
+  type LngLat,
+} from "@/lib/geo";
+import {
+  STATIC_CACHE_CONTROL,
+  errorResponse,
+  jsonResponse,
+  optionsResponse,
+} from "@/lib/http";
+import { getDb, type RouteDoc } from "@/lib/mongo";
+import { escapeRegex, getRouteCandidates } from "@/lib/normalize";
 
 export const runtime = "nodejs";
 
-function simplifyLineString(
-    coornidates: number[][],
-    tolerance: number
-) {
-    if (coornidates.length <= 2) return coornidates;
-
-    const simplified: number[][] = [coornidates[0]];
-    let lastKept = coornidates[0];
-
-    for (let i = 1; i < coornidates.length - 1; i++) {
-        const [lng, lat] = coornidates[i];
-        const [lastLng, lastLat] = lastKept;
-
-        const dist = Math.abs(lng - lastLng) + Math.abs(lat - lastLat);
-
-        if (dist >= tolerance) {
-            simplified.push(coornidates[i]);
-            lastKept = coornidates[i];
-        }
-    } 
-    simplified.push(coornidates[coornidates.length-1]);
-    return simplified;
+export async function OPTIONS() {
+  return optionsResponse();
 }
 
 export async function GET(req: NextRequest) {
+  const started = performance.now();
+  const sp = req.nextUrl.searchParams;
 
-    const routeId = req.nextUrl.searchParams.get("routeId");
-    const simplifyParam = req.nextUrl.searchParams.get("simplify");
-    const simplifyTolerance = simplifyParam ? Number(simplifyParam): null;
+  const routeIdRaw = sp.get("routeId");
+  const serviceRaw = sp.get("service")?.trim() || null;
+  const bboxParsed = parseBbox(sp.get("bbox"));
+  if (bboxParsed && "error" in bboxParsed) {
+    return errorResponse(bboxParsed.error, 400);
+  }
 
-    const normalizedRouteId = routeId
-        ? routeId
-            .toUpperCase()
-            .trim()
-            .replace(/\s+/g, "")
-            .replace(/^(\d+)([A-Z])$/, "$1-$2")
-        : null;     
+  const simplifyTolerance = parseTolerance(sp.get("simplify"));
+  const limit = parseLimit(sp.get("limit"), 200, 1000);
+  const includeStops =
+    sp.get("includeStops") === "1" || sp.get("includeStops") === "true";
 
-    const bboxParam = req.nextUrl.searchParams.get("bbox");
+  const cacheKey = `routes:${routeIdRaw ?? ""}:${serviceRaw ?? ""}:${bboxParsed?.raw ?? ""}:${simplifyTolerance ?? ""}:${limit}:${includeStops ? 1 : 0}`;
 
-    const client = await clientPromise;
-    const db = client.db("bmtc");
-    const collection = db.collection("routes");
+  try {
+    const { value, cacheHit } = await staticCache.getOrSet(cacheKey, async () => {
+      const db = await getDb();
+      const collection = db.collection<RouteDoc>("routes");
+      const query: Record<string, unknown> = {};
 
-    const query: any = {};
+      if (routeIdRaw) {
+        const candidates = getRouteCandidates(routeIdRaw);
+        query.$or = [
+          { name: { $in: candidates } },
+          { id: { $in: candidates } },
+          { chalo_route_id: routeIdRaw.trim() },
+        ];
+      }
 
-    if (normalizedRouteId){
-        query.id = normalizedRouteId;
-    }
-
-    if (bboxParam) {
-        const [minLng, minLat, maxLng, maxLat] = bboxParam.split(",").map(Number);
-
-        if ([minLng, minLat, maxLng, maxLat].some(Number.isNaN)) {
-            return new Response("Invalid bbox", { status: 400 });
+      if (serviceRaw) {
+        const upper = serviceRaw.toUpperCase();
+        if (["OD", "VJ", "VVJ", "EXP"].includes(upper)) {
+          query.service_category = upper;
+        } else {
+          query.service_type = { $regex: `^${escapeRegex(serviceRaw)}`, $options: "i" };
         }
+      }
 
+      if (bboxParsed) {
         query.geometry = {
-            $geoWithin: {
-                $box: [
-                    [minLng, minLat],
-                    [maxLng, maxLat]
-                ]
-            }
+          $geoWithin: {
+            $box: [
+              [bboxParsed.minLng, bboxParsed.minLat],
+              [bboxParsed.maxLng, bboxParsed.maxLat],
+            ],
+          },
         };
-    }
+      }
 
-    const docs = await collection.find(
-        query,
-        {
-            projection: {
-                _id: 0,
-                geometry: 1,
-                name: 1,
-                full_name: 1,
-                trip_count: 1,
-                stop_count: 1,
-                id: 1,
-                direction_id: 1
-            }
+      const projection: Record<string, 0 | 1> = {
+        _id: 0,
+        id: 1,
+        chalo_route_id: 1,
+        name: 1,
+        full_name: 1,
+        first_stop: 1,
+        last_stop: 1,
+        direction: 1,
+        direction_id: 1,
+        service_type: 1,
+        service_category: 1,
+        is_airport: 1,
+        is_premium: 1,
+        stop_count: 1,
+        trip_count: 1,
+        geometry: 1,
+      };
+      if (includeStops) {
+        projection.stop_list = 1;
+        projection.stop_ids = 1;
+      }
+
+      const docs = await collection
+        .find(query, { projection })
+        .limit(limit)
+        .toArray();
+
+      const features = docs.map((doc) => {
+        const coordinates: LngLat[] =
+          simplifyTolerance && doc.geometry?.type === "LineString"
+            ? simplifyLineString(doc.geometry.coordinates, simplifyTolerance)
+            : doc.geometry.coordinates;
+
+        const properties: Record<string, unknown> = {
+          id: doc.id,
+          chalo_route_id: doc.chalo_route_id,
+          name: doc.name,
+          full_name: doc.full_name,
+          first_stop: doc.first_stop,
+          last_stop: doc.last_stop,
+          direction: doc.direction,
+          direction_id: doc.direction_id,
+          service_type: doc.service_type,
+          service_category: doc.service_category,
+          is_airport: doc.is_airport,
+          is_premium: doc.is_premium,
+          stop_count: doc.stop_count,
+          trip_count: doc.trip_count ?? 0,
+        };
+        if (includeStops) {
+          properties.stop_list = doc.stop_list ?? [];
+          properties.stop_ids = doc.stop_ids ?? [];
         }
-    )
-    .limit(200)
-    .toArray();
 
-    let features = docs.map((doc: any) => ({
-        type: "Feature",
-        geometry: doc.geometry,
-        properties: {
-            name: doc.name,
-            full_name: doc.full_name,
-            trip_count: doc.trip_count,
-            stop_count: doc.stop_count,
-            id: doc.id,
-            direction_id: doc.direction_id
-        }
-    }));
+        return {
+          type: "Feature" as const,
+          geometry: {
+            type: "LineString" as const,
+            coordinates,
+          },
+          properties,
+        };
+      });
 
-    if (simplifyTolerance) {
-        features = features.map((feature: any) => {
-            if (feature.geometry.type !== "LineString") return feature;
-
-            return {
-                ...feature,
-                geometry: {
-                    ...feature.geometry,
-                    coordinates: simplifyLineString(
-                        feature.geometry.coordinates, simplifyTolerance
-                    )
-                }
-            };
-        });
-    }
-
-    return Response.json(
-        {
-            type: "FeatureCollection",
-            features
+      return {
+        type: "FeatureCollection" as const,
+        features,
+        meta: {
+          count: features.length,
+          routeId: routeIdRaw ? getRouteCandidates(routeIdRaw).at(-1) ?? routeIdRaw : null,
+          bbox: bboxParsed?.raw ?? null,
+          service: serviceRaw,
+          simplified: simplifyTolerance !== null,
+          tolerance: simplifyTolerance,
         },
-        {
-            headers: {
-                "Cache-Control": "public, max-age=3600"
-            }
-        }
-    );
+      };
+    });
+
+    return jsonResponse(value, {
+      cacheControl: STATIC_CACHE_CONTROL,
+      cacheStatus: cacheHit ? "HIT" : "MISS",
+      durationMs: performance.now() - started,
+    });
+  } catch (err) {
+    console.error("[/api/bmtc/routes] Error:", err);
+    return errorResponse("Failed to fetch routes", 500);
+  }
 }
-
-
-
-// export async function GET() {
-//     const res = await fetch(process.env.BMTC_ROUTES_URL !, {
-//         cache: "no-store" // http cachin
-//        // next: { revalidate: 864000 } // 24h cache
-//     })
-
-//     if (!res.ok) {
-//         return new Response("Failed To Fetch Routes", { status: 500 });
-//     }
-
-//     return new Response(await res.text(), {
-//         headers: {
-//             "Content-Type": "application/json",
-//             "Cache-Control": "public,max-age=86400, stale-while-revalidate=43200"
-//         }
-//     });
-// }
